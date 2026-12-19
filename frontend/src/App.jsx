@@ -1,5 +1,5 @@
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -54,6 +54,12 @@ function App() {
   // Incident Memory search
   const [memorySearch, setMemorySearch] = useState("");
 
+  // Live ModSecurity / OWASP CRS events
+  const [liveWafAlerts, setLiveWafAlerts] = useState([]);
+  const [wafCollectorStatus, setWafCollectorStatus] = useState("checking");
+  const [wafLastPoll, setWafLastPoll] = useState(null);
+  const [wafRefreshError, setWafRefreshError] = useState("");
+
   // Sidebar menu
   const menu = [
     { name: "Dashboard", icon: LayoutDashboard },
@@ -61,8 +67,35 @@ function App() {
     { name: "AI Investigation", icon: Brain },
     { name: "Incident Memory", icon: Activity },
     { name: "Log Analysis", icon: FileText },
+    { name: "WAF Monitor", icon: ShieldCheck },
     { name: "Settings", icon: Settings },
   ];
+
+  // Poll the backend collector while the WAF Monitor is open.
+  useEffect(() => {
+    if (active !== "WAF Monitor") return undefined;
+
+    let cancelled = false;
+    const loadWafEvents = async () => {
+      try {
+        const response = await fetch(`${API_URL}/api/waf/events`);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || "Unable to load WAF events");
+        if (!cancelled) {
+          setLiveWafAlerts(Array.isArray(data.alerts) ? data.alerts : []);
+          setWafCollectorStatus(data.collector || "unknown");
+          setWafLastPoll(data.last_poll || null);
+          setWafRefreshError(data.collector_error || "");
+        }
+      } catch (err) {
+        if (!cancelled) setWafRefreshError(err.message);
+      }
+    };
+
+    loadWafEvents();
+    const timer = window.setInterval(loadWafEvents, 3000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [active]);
 
   // =====================================
   // CSV LOG UPLOAD
@@ -70,7 +103,7 @@ function App() {
 
   const handleUpload = async () => {
     if (!file) {
-      setError("Please select a CSV file first.");
+      setError("Please select a supported security log file first.");
       return;
     }
 
@@ -96,7 +129,7 @@ function App() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "CSV upload failed");
+        throw new Error(data.detail || "Log upload failed");
       }
 
       setResults(data);
@@ -142,6 +175,9 @@ function App() {
             time_window_minutes: alert.time_window_minutes,
             first_seen: alert.first_seen,
             last_seen: alert.last_seen,
+            destination_ip: alert.destination_ip,
+            log_source: alert.log_source,
+            evidence: alert.evidence,
           }),
         }
       );
@@ -196,10 +232,11 @@ function App() {
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
-            incident_id: `CS-${Date.now()}`,
+            incident_id: selectedAlert.incident_id || `CS-${Date.now()}`,
             root_cause: rootCause.trim(),
             resolution: resolution.trim(),
             analyst_confirmed: true,
+            incident_context: selectedAlert,
           }),
         }
       );
@@ -493,7 +530,7 @@ function App() {
                 <div>
                   <h3>Security Log Analysis</h3>
                   <p>
-                    Upload CSV security logs to detect potential threats.
+                    Upload CSV, JSON, XML or text security logs for SOC and WAF threat detection.
                   </p>
                 </div>
 
@@ -503,7 +540,7 @@ function App() {
 
               <input
                 type="file"
-                accept=".csv"
+                accept=".csv,.json,.jsonl,.ndjson,.xml,.log,.txt"
                 onChange={(e) => {
                   setFile(e.target.files?.[0] || null);
                   setError("");
@@ -1041,6 +1078,189 @@ function App() {
           </section>
         )}
 
+        {/* WAF MONITOR PAGE */}
+        {active === "WAF Monitor" && (
+          <section className="panel">
+            <div className="panel-heading">
+              <div>
+                <h3>Web Application Firewall Monitor</h3>
+                <p>Live ModSecurity + OWASP CRS detections collected from Docker audit logs.</p>
+              </div>
+              <ShieldCheck size={25} />
+            </div>
+
+            <div className="settings-item">
+              <span>Detection engine</span>
+              <strong>ModSecurity + OWASP CRS</strong>
+            </div>
+            <div className="settings-item">
+              <span>Audit collector</span>
+              <strong>{wafCollectorStatus}</strong>
+            </div>
+            <div className="settings-item">
+              <span>Detection mode</span>
+              <strong>DetectionOnly — requests are monitored, not blocked</strong>
+            </div>
+            <div className="settings-item">
+              <span>Last refresh</span>
+              <strong>{wafLastPoll ? new Date(wafLastPoll).toLocaleTimeString() : "Waiting for collector"}</strong>
+            </div>
+
+            {wafRefreshError && (
+              <div className="empty-note">
+                WAF collector notice: {wafRefreshError}. Check that Docker is running and the container is named cybersentinel-waf.
+              </div>
+            )}
+
+            <div className="panel-heading">
+              <div>
+                <h3>Live WAF alerts ({liveWafAlerts.length})</h3>
+                <p>Automatically refreshes every 3 seconds while this page is open.</p>
+              </div>
+              <button className="primary-button" onClick={async () => {
+                try {
+                  const response = await fetch(`${API_URL}/api/waf/events`);
+                  const data = await response.json();
+                  if (!response.ok) throw new Error(data.detail || "Refresh failed");
+                  setLiveWafAlerts(data.alerts || []);
+                  setWafCollectorStatus(data.collector || "unknown");
+                  setWafLastPoll(data.last_poll || null);
+                  setWafRefreshError(data.collector_error || "");
+                } catch (err) { setWafRefreshError(err.message); }
+              }}>
+                <RefreshCw size={15} /> Refresh
+              </button>
+            </div>
+
+            {/* INCIDENT RESPONSE TIMELINE */}
+            <div style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(145px, 1fr))",
+              gap: 10,
+              margin: "14px 0 20px",
+              padding: 14,
+              border: "1px solid rgba(148, 163, 184, 0.18)",
+              borderRadius: 12,
+              background: "rgba(15, 23, 42, 0.35)"
+            }}>
+              {[
+                { label: "Detection", done: liveWafAlerts.length > 0, detail: "WAF event collected" },
+                { label: "AI investigation", done: Boolean(investigation && selectedAlert), detail: "Groq findings generated" },
+                { label: "Analyst verification", done: savedIncident, detail: "Analyst confirmation saved" },
+                { label: "Hindsight memory", done: savedIncident, detail: "Memory submitted" }
+              ].map((step, index) => (
+                <div key={step.label} style={{
+                  minWidth: 0,
+                  padding: 11,
+                  borderRadius: 9,
+                  border: `1px solid ${step.done ? "rgba(52, 211, 153, 0.38)" : "rgba(148, 163, 184, 0.16)"}`,
+                  background: step.done ? "rgba(16, 185, 129, 0.08)" : "rgba(148, 163, 184, 0.04)"
+                }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, marginBottom: 6 }}>
+                    <span style={{
+                      width: 21, height: 21, borderRadius: "50%",
+                      display: "inline-flex", alignItems: "center", justifyContent: "center",
+                      fontSize: 11, fontWeight: 700,
+                      color: step.done ? "#34d399" : "#94a3b8",
+                      background: step.done ? "rgba(16, 185, 129, 0.16)" : "rgba(148, 163, 184, 0.12)"
+                    }}>{step.done ? "✓" : index + 1}</span>
+                    <strong style={{ fontSize: 12, lineHeight: 1.3 }}>{step.label}</strong>
+                  </div>
+                  <span style={{ display: "block", fontSize: 10, color: step.done ? "#6ee7b7" : "#94a3b8", lineHeight: 1.4 }}>
+                    {step.done ? step.detail : "Pending"}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {liveWafAlerts.length ? liveWafAlerts.map((alert) => (
+              <div className="alert-row" key={alert.id} style={{
+                alignItems: "flex-start",
+                gap: 14,
+                minWidth: 0,
+                width: "100%",
+                boxSizing: "border-box",
+                overflow: "hidden",
+                flexWrap: "wrap"
+              }}>
+                <div className="alert-icon" style={{ flex: "0 0 auto" }}><ShieldCheck /></div>
+                <div className="alert-info" style={{ flex: "1 1 360px", minWidth: 0, maxWidth: "100%", overflow: "hidden" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                    <h4 style={{ margin: 0 }}>{alert.threat_type}</h4>
+                    <span className={`severity ${alert.severity === "CRITICAL" || alert.severity === "HIGH" ? "high" : "medium"}`}>
+                      {alert.severity}
+                    </span>
+                  </div>
+
+                  <p style={{ overflowWrap: "anywhere" }}>
+                    Source IP: {alert.source_ip} · {alert.request_method} {alert.request_uri}
+                  </p>
+                  <p style={{ overflowWrap: "anywhere" }}>{alert.description}</p>
+
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 7, margin: "10px 0" }}>
+                    {(alert.rule_ids || []).map((ruleId) => (
+                      <span key={ruleId} style={{
+                        display: "inline-flex", padding: "4px 8px", borderRadius: 6,
+                        fontSize: 11, fontWeight: 600, color: "#c4b5fd",
+                        background: "rgba(139, 92, 246, 0.13)",
+                        border: "1px solid rgba(139, 92, 246, 0.25)"
+                      }}>CRS {ruleId}</span>
+                    ))}
+                    <span style={{
+                      display: "inline-flex", padding: "4px 8px", borderRadius: 6,
+                      fontSize: 11, color: "#fbbf24",
+                      background: "rgba(245, 158, 11, 0.10)",
+                      border: "1px solid rgba(245, 158, 11, 0.22)"
+                    }}>Anomaly score: {alert.anomaly_score ?? "N/A"}</span>
+                  </div>
+
+                  {alert.evidence && (
+                    <details style={{ width: "100%", minWidth: 0, margin: "10px 0" }}>
+                      <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 12 }}>
+                        View detection evidence
+                      </summary>
+                      <pre className="code-evidence" style={{
+                        display: "block",
+                        width: "100%",
+                        maxWidth: "100%",
+                        maxHeight: 260,
+                        boxSizing: "border-box",
+                        marginTop: 8,
+                        padding: 12,
+                        overflowX: "auto",
+                        overflowY: "auto",
+                        whiteSpace: "pre-wrap",
+                        overflowWrap: "anywhere",
+                        wordBreak: "break-word",
+                        fontSize: 11,
+                        lineHeight: 1.55
+                      }}>{alert.evidence}</pre>
+                    </details>
+                  )}
+
+                  {alert.recommendation && (
+                    <p style={{ overflowWrap: "anywhere" }}>
+                      <strong>Recommendation:</strong> {alert.recommendation}
+                    </p>
+                  )}
+
+                  <button className="primary-button investigate-button" disabled={investigating} onClick={() => handleInvestigate(alert)}>
+                    <Brain size={15} /> {investigating && selectedAlert?.id === alert.id ? "Investigating..." : "Investigate with AI"}
+                  </button>
+                </div>
+              </div>
+            )) : (
+              <div className="empty-note">
+                <Clock size={16} /> No live ModSecurity detections collected yet. Send a test request through http://localhost:8080 and refresh.
+              </div>
+            )}
+
+            <p className="memory-disclaimer">
+              Events are collected from the ModSecurity container's JSON audit output. DetectionOnly mode does not block requests. Review detections before treating them as confirmed incidents.
+            </p>
+          </section>
+        )}
+
         {/* LOG ANALYSIS PAGE */}
 
         {active === "Log Analysis" && (
@@ -1051,7 +1271,7 @@ function App() {
               <div>
                 <h3>Log Analysis</h3>
                 <p>
-                  Upload and analyze CSV security logs.
+                  Upload and analyze CSV, JSON, JSONL, NDJSON, XML, LOG and TXT security logs.
                 </p>
               </div>
 
@@ -1059,7 +1279,7 @@ function App() {
             </div>
 
             <p>
-              Use the Dashboard to upload your CSV file and
+              Use the Dashboard to upload a supported log file and
               view the detection results.
             </p>
 
